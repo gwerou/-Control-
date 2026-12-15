@@ -94,9 +94,14 @@ object HidRemoteManager {
                 hidDevice = null; connectedDevice = null
                 appRegistered = false; profileProxyConnected = false
                 appContext?.let { init(it) }
+                // 通知设备页重读（白名单里设备照常显示）；系统加载配对列表有延迟，稍后再补刷一次
+                bumpDeviceList()
+                mainHandler.postDelayed({ bumpDeviceList() }, 1500L)
             } else if (state == BluetoothAdapter.STATE_TURNING_OFF || state == BluetoothAdapter.STATE_OFF) {
                 // 蓝牙关了就不存在“可被发现”，直接清倒计时，避免按钮停在旧秒数
                 clearDiscoverState()
+                // 让设备页按白名单刷新（此时系统读不到配对，但仍应显示已有设备而非空白）
+                bumpDeviceList()
             }
         }
     }
@@ -192,18 +197,35 @@ object HidRemoteManager {
     val connectedAddress: String? get() = connectedDevice?.address
 
     /**
-     * 只返回本 App 白名单中、且系统仍配对着的设备；不再暴露手机全部蓝牙设备。
-     * 系统里已取消配对的地址会顺手从白名单剔除，所以"取消配对"后列表自动少一项。
+     * 只返回本 App 白名单里的遥控设备；不再暴露手机全部蓝牙设备。
+     *
+     * 关于「取消配对自动清理」：只有蓝牙已开启、系统能正常读出配对列表时，才把白名单里
+     * 确实已解除配对的地址剔除（再逐个用 bondState 二次确认）。蓝牙关闭 / 刚打开尚未加载完 /
+     * 系统读取异常时，bondedDevices 会是空集——这绝不能当成「用户取消了配对」，
+     * 否则关一次蓝牙白名单就被整批清掉，设备再也连不上。此时保留白名单并按地址还原设备对象。
      */
     val pairedDevices: Set<BluetoothDevice>
         get() {
             if (!::prefs.isInitialized) return emptySet()
             return try {
-                val bonded = (appContext?.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)
-                    ?.adapter?.bondedDevices ?: emptySet()
                 val whitelist = prefs.getStringSet(PREF_REMOTE_DEVICES, emptySet()) ?: emptySet()
+                if (whitelist.isEmpty()) return emptySet()
+                val adapter = (appContext?.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
+                // 从地址还原设备对象（蓝牙未开时 name 读不到，会回退地址显示），不清理白名单
+                fun byAddress() = whitelist.mapNotNull { addr ->
+                    try { adapter?.getRemoteDevice(addr) } catch (e: Exception) { null }
+                }.toSet()
+                // 蓝牙关闭 / 适配器不可用：列表照常保留，只是连不上
+                if (adapter == null || !adapter.isEnabled) return byAddress()
+                val bonded = try { adapter.bondedDevices } catch (e: Exception) { null }
+                // 刚打开蓝牙时系统配对列表可能尚未加载，读到空不能当作全部取消配对
+                if (bonded.isNullOrEmpty()) return byAddress()
                 val bondedAddrs = bonded.map { it.address }.toSet()
-                val stale = whitelist.filterNot { it in bondedAddrs }
+                val stale = whitelist.filterNot { it in bondedAddrs }.filter { addr ->
+                    // 二次确认：逐个查 bondState，避免系统列表短暂不全时误删
+                    try { adapter.getRemoteDevice(addr).bondState == BluetoothDevice.BOND_NONE }
+                    catch (e: Exception) { false }
+                }
                 if (stale.isNotEmpty()) {
                     val kept = whitelist.toMutableSet().apply { removeAll(stale.toSet()) }
                     prefs.edit().putStringSet(PREF_REMOTE_DEVICES, kept).apply()
