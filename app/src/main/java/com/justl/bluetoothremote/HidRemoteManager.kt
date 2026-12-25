@@ -462,10 +462,17 @@ object HidRemoteManager {
         initializing = true
         initStartedAt = System.currentTimeMillis()
         _state.value = HidState.Registering
+        scheduleRegisterWatchdog()
         val requested = try {
             adapter.getProfileProxy(appContext, serviceListener, BluetoothProfile.HID_DEVICE)
         } catch (e: Exception) { false }
-        if (!requested) initializing = false
+        if (!requested) {
+            // 不支持蓝牙 HID 的机型：getProfileProxy 直接被拒。
+            // 这里必须立刻给失败看板，不能停在「HID 注册中…」
+            initializing = false
+            recordTrace("getProfileProxy=false")
+            reportRegisterFailure()
+        }
         return requested
     }
 
@@ -478,7 +485,10 @@ object HidRemoteManager {
                 try { registerHidApp() }
                 catch (e: SecurityException) { _state.value = HidState.Error("蓝牙权限未就绪，请重试") }
             } else {
+                // 系统不支持 BluetoothHidDevice（不支持的机型）：立刻给失败看板，不卡「注册中」
                 initializing = false
+                recordTrace("onServiceConnected=非HID代理")
+                reportRegisterFailure()
             }
         }
 
@@ -492,6 +502,25 @@ object HidRemoteManager {
             _state.value = HidState.Idle
             scheduleRecovery(1200)
         }
+    }
+
+    /**
+     * 注册看门狗（仅 UI 兜底，绝不重建代理 / 绝不动注册链路）：
+     * 不支持蓝牙 HID 的机型上 getProfileProxy 可能返回 true 却永远不回调，
+     * 旧版会一直停在「HID 注册中…」。这里超时后统一切到 .28 的失败看板
+     * （原因清单 + 尝试记录），注册一旦成功立即取消，不影响任何正常注册。
+     */
+    private val registerWatchdog = Runnable {
+        if (appRegistered) return@Runnable
+        if (_state.value !is HidState.Registering) return@Runnable
+        android.util.Log.w("HidRemote", "注册看门狗超时：仍无 profile/注册结果，转失败看板")
+        recordTrace("看门狗超时(无注册结果)")
+        reportRegisterFailure()
+    }
+
+    private fun scheduleRegisterWatchdog() {
+        mainHandler.removeCallbacks(registerWatchdog)
+        mainHandler.postDelayed(registerWatchdog, 6000L)
     }
 
     /** 延迟自恢复：profile 被系统临时断开时自动重建，避免卡在“未就绪” */
@@ -556,6 +585,7 @@ object HidRemoteManager {
         } else {
             // 可能被系统判定为重复注册；先注销再重试一次，避免卡死
             _state.value = HidState.Registering
+            scheduleRegisterWatchdog()
             mainHandler.postDelayed({
                 if (hidDevice !== hid) {
                     // 代理已切换：本次重试作废。仅当没有新注册流程占用时才释放 registering，
@@ -589,6 +619,7 @@ object HidRemoteManager {
 
     /** 明确向用户报告 HID 注册失败：状态栏与设备页都会显示，不再停在无声的「准备中」 */
     private fun reportRegisterFailure() {
+        mainHandler.removeCallbacks(registerWatchdog)
         synchronized(regLock) {
             appRegistered = false
             initializing = false
@@ -608,6 +639,7 @@ object HidRemoteManager {
      * 连接失败冷却在系统确认注册（onAppStatusChanged）时会被清掉，保证回调到达后必定重试一次。
      */
     private fun onRegistered(clearFailures: Boolean) {
+        mainHandler.removeCallbacks(registerWatchdog)
         synchronized(regLock) {
             appRegistered = true
             initializing = false
