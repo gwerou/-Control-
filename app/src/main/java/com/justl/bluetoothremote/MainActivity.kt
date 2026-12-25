@@ -1,3 +1,19 @@
+/*
+ * Copyright 2026 Just L
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
 package com.justl.bluetoothremote
 
 import android.Manifest
@@ -85,7 +101,10 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         if (::volumeKeyMapper.isInitialized) volumeKeyMapper.releaseAll()
         // 关闭应用即收回“可被发现”，别让手机在后台继续被别人搜到
-        if (isFinishing) HidRemoteManager.stopDiscoverable()
+        if (isFinishing) {
+            HidRemoteManager.stopDiscoverable()
+            HidKeepAliveService.stop(this)
+        }
         super.onDestroy()
     }
 
@@ -130,6 +149,14 @@ class MainActivity : ComponentActivity() {
         } else {
             permissions += Manifest.permission.BLUETOOTH
             permissions += Manifest.permission.BLUETOOTH_ADMIN
+            // Android 9~11 扫描附近蓝牙设备需要「位置信息」权限（Android 12+ 才改为「附近设备」）；
+            // 不授予只影响从本机扫描，不影响 HID 注册
+            permissions += Manifest.permission.ACCESS_FINE_LOCATION
+            permissions += Manifest.permission.ACCESS_COARSE_LOCATION
+        }
+        // 保活前台服务的常驻通知：Android 13+ 需运行时授权，拒绝也不影响服务本身保活
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            permissions += Manifest.permission.POST_NOTIFICATIONS
         }
         val needed = permissions.filter {
             ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED

@@ -1,6 +1,24 @@
+/*
+ * Copyright 2026 Just L
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
 package com.justl.bluetoothremote.ui
 
 import android.bluetooth.BluetoothDevice
+import android.content.Intent
+import android.provider.Settings
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -15,6 +33,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -27,6 +46,7 @@ fun DevicesScreen(
     onMakeDiscoverable: () -> Unit,
     connected: Boolean
 ) {
+    val context = LocalContext.current
     var refreshTick by remember { mutableIntStateOf(0) }
     val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current
     DisposableEffect(lifecycle) {
@@ -35,7 +55,10 @@ fun DevicesScreen(
             override fun onResume(owner: androidx.lifecycle.LifecycleOwner) { refreshTick++ }
         }
         lifecycle.lifecycle.addObserver(observer)
-        onDispose { lifecycle.lifecycle.removeObserver(observer) }
+        onDispose {
+            lifecycle.lifecycle.removeObserver(observer)
+            HidRemoteManager.stopDeviceScan()
+        }
     }
 
     // 配对成功 / 忘记设备时 HidRemoteManager 会自增版本号：
@@ -51,6 +74,26 @@ fun DevicesScreen(
     val hidState by HidRemoteManager.state.collectAsState()
     val connectedAddr = remember(hidState) { HidRemoteManager.connectedAddress }
     val message by HidRemoteManager.lastMessage.collectAsState()
+    val localName by remember(refreshTick, listRevision) {
+        mutableStateOf(HidRemoteManager.localBluetoothName())
+    }
+    val regError = hidState as? HidRemoteManager.HidState.Error
+    val registering = hidState as? HidRemoteManager.HidState.Registering
+    val compatActive = when (hidState) {
+        is HidRemoteManager.HidState.Registered -> (hidState as HidRemoteManager.HidState.Registered).compat
+        is HidRemoteManager.HidState.Connected -> (hidState as HidRemoteManager.HidState.Connected).compat
+        else -> false
+    }
+    val deviceInfo = remember { HidRemoteManager.deviceInfo() }
+
+    // 「从本设备发起连接」：扫描弹窗
+    var showScanDialog by remember { mutableStateOf(false) }
+    val scanning by HidRemoteManager.scanning.collectAsState()
+    val scannedDevices by HidRemoteManager.scannedDevices.collectAsState()
+    LaunchedEffect(showScanDialog) {
+        if (showScanDialog) HidRemoteManager.startDeviceScan()
+        else HidRemoteManager.stopDeviceScan()
+    }
 
     var pendingRemove by remember { mutableStateOf<BluetoothDevice?>(null) }
     pendingRemove?.let { device ->
@@ -83,9 +126,152 @@ fun DevicesScreen(
         )
     }
 
+    if (showScanDialog) {
+        AlertDialog(
+            onDismissRequest = { showScanDialog = false },
+            title = { Text("从本设备发起连接", color = TextPrimary, fontSize = 17.sp) },
+            text = {
+                Column {
+                    Text(
+                        "请先取消双方旧配对，再选择下面搜索到的设备发起配对；配对成功后会自动连接。",
+                        color = TextSecondary, fontSize = 12.sp, lineHeight = 18.sp
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 300.dp)
+                            .verticalScroll(rememberScrollState())
+                    ) {
+                        if (scannedDevices.isEmpty()) {
+                            Text(
+                                if (scanning) "正在搜索附近蓝牙设备…"
+                                else "未发现可配对的设备。请确认对方已开启蓝牙、已取消旧配对，然后点「重新扫描」。",
+                                color = TextTertiary, fontSize = 12.sp, lineHeight = 18.sp,
+                                modifier = Modifier.padding(vertical = 10.dp)
+                            )
+                        } else {
+                            scannedDevices.forEach { found ->
+                                Row(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(BgSurface2)
+                                        .clickable {
+                                            HidRemoteManager.pairAndConnect(found)
+                                            showScanDialog = false
+                                        }
+                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        AppIcons.Bluetooth, null,
+                                        tint = Accent, modifier = Modifier.size(17.dp)
+                                    )
+                                    Spacer(Modifier.width(10.dp))
+                                    Column(Modifier.weight(1f)) {
+                                        Text(found.safeName(), color = TextPrimary, fontSize = 13.sp)
+                                        Text(found.address, color = TextTertiary, fontSize = 10.sp)
+                                    }
+                                    Text("配对", color = Accent, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                                }
+                                Spacer(Modifier.height(6.dp))
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { HidRemoteManager.startDeviceScan() }) {
+                    Text("重新扫描", color = Accent)
+                }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(onClick = {
+                        context.startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
+                    }) { Text("蓝牙设置", color = TextSecondary) }
+                    TextButton(onClick = { showScanDialog = false }) {
+                        Text("关闭", color = TextSecondary)
+                    }
+                }
+            },
+            containerColor = BgSurface,
+            titleContentColor = TextPrimary,
+            textContentColor = TextSecondary
+        )
+    }
+
     Column(
         modifier.padding(horizontal = 16.dp).verticalScroll(rememberScrollState())
     ) {
+        // HID 注册失败：直接把原因、机型/安卓版本与尝试记录展示在本板块，不提供无效重试按钮
+        if (regError != null && regError.registrationFailure) {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(DangerRed.copy(alpha = 0.10f))
+                    .border(1.dp, DangerRed.copy(alpha = 0.38f), RoundedCornerShape(16.dp))
+                    .padding(horizontal = 14.dp, vertical = 12.dp)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        AppIcons.HelpOutline, null,
+                        tint = DangerRed, modifier = Modifier.size(15.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        "HID 注册失败",
+                        color = DangerRed, fontSize = 14.sp, fontWeight = FontWeight.Bold
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                Text("本机设备：$deviceInfo", color = TextPrimary, fontSize = 12.sp, lineHeight = 18.sp)
+                if (regError.detail.isNotBlank()) {
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        "尝试记录：${regError.detail}",
+                        color = TextSecondary, fontSize = 11.sp, lineHeight = 17.sp
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                Text("可能原因：", color = DangerRed, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    hidFailureHelpText(regError.compatSuspected),
+                    color = TextSecondary, fontSize = 12.sp, lineHeight = 18.sp
+                )
+            }
+            Spacer(Modifier.height(14.dp))
+        } else if (registering != null || compatActive) {
+            // HID 加载态 / 兼容模式运行态：明确显示档位与手柄限制
+            val isCompat = registering?.compat == true || compatActive
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(Accent.copy(alpha = 0.08f))
+                    .border(1.dp, Accent.copy(alpha = 0.25f), RoundedCornerShape(16.dp))
+                    .padding(horizontal = 14.dp, vertical = 10.dp)
+            ) {
+                Text(
+                    if (registering != null)
+                        (if (registering.compat) "启动兼容方案（档位1）…" else "HID 注册中（${registering.profileLabel}）…")
+                    else "兼容模式运行中（档位1）",
+                    color = Accent, fontSize = 13.sp, fontWeight = FontWeight.Medium
+                )
+                if (isCompat) {
+                    Spacer(Modifier.height(3.dp))
+                    Text(
+                        "兼容档位 1 仅支持键鼠 / 媒体键，不支持手柄模式。",
+                        color = TextSecondary, fontSize = 12.sp, lineHeight = 17.sp
+                    )
+                }
+            }
+            Spacer(Modifier.height(14.dp))
+        }
+
         // 已配对设备无法直接遥控的说明
         Column(
             Modifier
@@ -123,28 +309,35 @@ fun DevicesScreen(
         }
         Spacer(Modifier.height(14.dp))
 
-        // 让手机可被发现（主操作）：开启后按钮本身显示剩余秒数
+        // 从被控端连接：让手机可被发现，开启后按钮本身显示剩余秒数
         val discoverLeft by HidRemoteManager.discoverRemainingSec.collectAsState()
         val discovering = discoverLeft > 0
         Box(
             Modifier
                 .fillMaxWidth()
-                .height(50.dp)
+                .height(56.dp)
                 .clip(RoundedCornerShape(15.dp))
                 .background(if (discovering) Accent.copy(alpha = 0.75f) else Accent)
                 .clickable { onMakeDiscoverable() },
             contentAlignment = Alignment.Center
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(
-                    AppIcons.Bluetooth, null,
-                    tint = Color(0xFF0B0E14),
-                    modifier = Modifier.size(17.dp)
-                )
-                Spacer(Modifier.width(7.dp))
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        AppIcons.Bluetooth, null,
+                        tint = Color(0xFF0B0E14),
+                        modifier = Modifier.size(17.dp)
+                    )
+                    Spacer(Modifier.width(7.dp))
+                    Text(
+                        if (discovering) "可被发现中 · ${discoverLeft}s" else "从被控端连接",
+                        color = Color(0xFF0B0E14), fontSize = 15.sp, fontWeight = FontWeight.Bold
+                    )
+                }
+                Spacer(Modifier.height(2.dp))
                 Text(
-                    if (discovering) "可被发现中 · ${discoverLeft}s" else "让手机可被发现",
-                    color = Color(0xFF0B0E14), fontSize = 15.sp, fontWeight = FontWeight.Bold
+                    "本机蓝牙名：$localName",
+                    color = Color(0xFF0B0E14).copy(alpha = 0.75f), fontSize = 11.sp
                 )
             }
         }
@@ -155,6 +348,31 @@ fun DevicesScreen(
                 color = TextTertiary, fontSize = 11.sp,
                 modifier = Modifier.padding(horizontal = 4.dp)
             )
+        }
+        Spacer(Modifier.height(10.dp))
+
+        // 从本设备发起连接：扫描附近未配对设备并由本机发起配对
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .height(48.dp)
+                .clip(RoundedCornerShape(15.dp))
+                .background(BgSurface2)
+                .border(1.dp, Accent.copy(alpha = 0.35f), RoundedCornerShape(15.dp))
+                .clickable { showScanDialog = true },
+            contentAlignment = Alignment.Center
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    AppIcons.Bluetooth, null,
+                    tint = Accent, modifier = Modifier.size(16.dp)
+                )
+                Spacer(Modifier.width(7.dp))
+                Text(
+                    "从本设备发起连接",
+                    color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium
+                )
+            }
         }
 
         if (message.isNotBlank()) {
