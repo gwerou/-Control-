@@ -82,8 +82,6 @@ fun AppRoot(settings: SettingsStore) {
     // 布局编辑：关闭 / 编辑
     var editMode by remember { mutableStateOf(EditMode.OFF) }
     var picker by remember { mutableStateOf<PickerState?>(null) }
-    // HID 注册失败说明框：点状态栏「重试」时先解释原因，再决定是否重试
-    var showHidHelp by remember { mutableStateOf(false) }
     val dragState = remember { DragState() }
     val currentPage by settings.activePage.collectAsState()
 
@@ -136,19 +134,19 @@ fun AppRoot(settings: SettingsStore) {
     val connected = hidState is HidRemoteManager.HidState.Connected
     val statusText = when (val s = hidState) {
         is HidRemoteManager.HidState.Connected -> s.deviceName
-        is HidRemoteManager.HidState.Registering -> "初始化中…"
+        is HidRemoteManager.HidState.Registering -> "HID 注册中…"
         is HidRemoteManager.HidState.Registered -> "等待连接"
-        is HidRemoteManager.HidState.Error -> s.message
+        is HidRemoteManager.HidState.Error -> "HID 注册失败"
         else -> "未就绪"
     }
-    val needsRetry = hidState is HidRemoteManager.HidState.Idle ||
-            hidState is HidRemoteManager.HidState.Error
+    // HID 注册失败后不提供无效的重试入口，失败原因直接显示在设备页板块
+    val needsRetry = hidState is HidRemoteManager.HidState.Idle
 
     val discoverLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         // ACTION_REQUEST_DISCOVERABLE 正常返回时 resultCode 是授予的秒数；
-        // 个别机型返回 RESULT_OK(-1)，此时按默认 60 秒处理。取消为 RESULT_CANCELED(0)。
+        // 个别机型返回 RESULT_OK(-1)，此时按默认 300 秒处理。取消为 RESULT_CANCELED(0)。
         val granted = result.resultCode
         if (granted == android.app.Activity.RESULT_CANCELED) {
             HidRemoteManager.onDiscoverableDenied()
@@ -212,7 +210,7 @@ fun AppRoot(settings: SettingsStore) {
                 statusText = statusText,
                 needsRetry = needsRetry,
                 onRetry = {
-                    if (hidState is HidRemoteManager.HidState.Error) showHidHelp = true
+                    if (hidState is HidRemoteManager.HidState.Error) page = Page.Devices
                     else HidRemoteManager.retryRegister()
                 }
             )
@@ -254,7 +252,7 @@ fun AppRoot(settings: SettingsStore) {
                                         needsRetry = needsRetry,
                                         editMode = editMode,
                                         onRetry = {
-                                            if (hidState is HidRemoteManager.HidState.Error) showHidHelp = true
+                                            if (hidState is HidRemoteManager.HidState.Error) page = Page.Devices
                                             else HidRemoteManager.retryRegister()
                                         },
                                         onBack = { page = Page.Remote },
@@ -323,18 +321,6 @@ fun AppRoot(settings: SettingsStore) {
         if (overlay == 1) FloatingKeyboardPanel(settings) { overlay = 0 }
         if (overlay == 2) FloatingShortcutPanel(settings) { overlay = 0 }
         if (overlay == 3) PageMenuOverlay(settings) { overlay = 0 }
-
-        // HID 注册失败的原因说明
-        if (showHidHelp) {
-            HidHelpDialog(
-                compatSuspected = (hidState as? HidRemoteManager.HidState.Error)?.compatSuspected == true,
-                onDismiss = { showHidHelp = false },
-                onRetry = {
-                    showHidHelp = false
-                    HidRemoteManager.retryRegister()
-                }
-            )
-        }
 
         // 功能 / 组件 / 详情面板
         when (val ps = picker) {
@@ -798,47 +784,18 @@ private fun HeaderIconButton(
     }
 }
 
-/** HID 注册失败说明：列出常见原因，疑似鸿蒙兼容环境时把兼容环境置顶。 */
-@Composable
-private fun HidHelpDialog(
-    compatSuspected: Boolean,
-    onDismiss: () -> Unit,
-    onRetry: () -> Unit
-) {
-    androidx.compose.material3.AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("HID 注册失败", color = TextPrimary) },
-        text = {
-            Column {
-                if (compatSuspected) {
-                    Text(
-                        "检测到本应用运行在鸿蒙兼容环境（卓易通 / 出境易）中。",
-                        color = DangerRed, fontSize = 14.sp, fontWeight = FontWeight.Medium
-                    )
-                    Text(
-                        "这类容器通常无法注册蓝牙 HID（把手机模拟成键盘 / 鼠标），重试也无法解决。请改用原生安卓设备，或等待兼容层适配。",
-                        color = TextSecondary, fontSize = 13.sp
-                    )
-                    Spacer(Modifier.height(10.dp))
-                    Text("其他可能原因：", color = TextTertiary, fontSize = 12.sp)
-                }
-                Text(
-                    "• 其他蓝牙鼠标 / 键盘类 App 占用了 HID，退出后重试\n" +
-                            "• 蓝牙刚开关或状态异常，关开蓝牙后重试\n" +
-                            "• 应用上次未正常退出，重启应用或手机后重试",
-                    color = TextSecondary, fontSize = 13.sp
-                )
-            }
-        },
-        confirmButton = {
-            androidx.compose.material3.TextButton(onClick = onRetry) {
-                Text("重试注册", color = Accent)
-            }
-        },
-        dismissButton = {
-            androidx.compose.material3.TextButton(onClick = onDismiss) {
-                Text("知道了", color = TextSecondary)
-            }
-        }
-    )
+/** HID 注册失败原因说明：直接展示在设备页失败板块内，不再依赖弹窗与重试按钮。 */
+internal fun hidFailureHelpText(compatSuspected: Boolean): String = buildString {
+    if (compatSuspected) {
+        append("检测到本应用运行在鸿蒙兼容环境（卓易通 / 出境易），此类容器通常无法注册蓝牙 HID。\n")
+    }
+    append("• 本机系统未开放蓝牙 HID 设备模式（部分机型 / 定制 ROM / 旧版安卓限制，无法把手机模拟成键盘鼠标）\n")
+    append("• 系统蓝牙协议栈或 HID 服务异常：关闭并重新打开蓝牙，或重启手机后再打开本 App\n")
+    append("• 系统精简 / 裁剪了蓝牙 HID Device Profile，导致 registerApp 被直接拒绝\n")
+    append("• 上次未正常退出，系统残留 HID SDP 注册记录：彻底关闭应用后重新打开，或重启手机\n")
+    append("• 省电 / 后台限制冻结了蓝牙服务：在系统设置中将本 App 设为「允许后台运行 / 无限制」\n")
+    append("• Android 12+ 未授予蓝牙连接权限（BLUETOOTH_CONNECT），需在系统设置中允许\n")
+    append("• Android 11 及更早没有「附近设备」权限（Android 12 才有），HID 注册不需要该权限；从本机扫描设备所需的是「位置信息」权限\n")
+    append("• 鸿蒙兼容容器（卓易通 / 出境易）不支持蓝牙 HID 设备模式\n")
+    append("\n若此前与电脑/电视配对过其它版本，请在双方取消配对后重新配对一次，清除主机缓存的旧 HID 描述符。")
 }

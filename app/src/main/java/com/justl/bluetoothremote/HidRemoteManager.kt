@@ -40,8 +40,26 @@ object HidRemoteManager {
         data object Registering : HidState
         data object Registered : HidState
         data class Connected(val deviceName: String) : HidState
-        /** compatSuspected 仅用于失败说明文案排序，不参与任何功能判断。 */
-        data class Error(val message: String, val compatSuspected: Boolean = false) : HidState
+        /**
+         * compatSuspected 仅用于失败说明文案排序，不参与任何功能判断。
+         * registrationFailure / detail 供设备页展示专门的失败板块与尝试记录。
+         */
+        data class Error(
+            val message: String,
+            val compatSuspected: Boolean = false,
+            val registrationFailure: Boolean = false,
+            val detail: String = ""
+        ) : HidState
+    }
+
+    /** 供设备页展示的机型与系统版本信息（失败排查用）。 */
+    fun deviceInfo(): String {
+        val model = listOf(Build.MANUFACTURER, Build.MODEL)
+            .filter { it.isNotBlank() && !it.equals("unknown", true) }
+            .joinToString(" ")
+        val rom = Build.VERSION.INCREMENTAL.takeIf { it.isNotBlank() } ?: Build.DISPLAY
+        return "$model · Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})" +
+            (if (rom.isNotBlank()) " · $rom" else "")
     }
 
     private var appContext: Context? = null
@@ -64,6 +82,31 @@ object HidRemoteManager {
     private var discoverEndMs = 0L
     /** 可发现结束后的配对宽限：用户可能还在电脑上确认配对，留一点时间把结果入白名单 */
     private val pairGraceMs = 2 * 60 * 1000L
+    /** App 主动发起配对的目标地址：配对成功后自动入白名单并尝试连接 */
+    @Volatile private var pendingPairAddress: String? = null
+    /** 配对成功后自动连接流程的目标地址：新配对/手动连别的设备会覆盖，防止旧定时任务抢连 */
+    @Volatile private var pairConnectAddress: String? = null
+    /** 扫描发现的未配对设备；供设备页「从本设备发起连接」弹窗使用 */
+    private val _scannedDevices = MutableStateFlow<List<BluetoothDevice>>(emptyList())
+    val scannedDevices: StateFlow<List<BluetoothDevice>> = _scannedDevices.asStateFlow()
+    private val _scanning = MutableStateFlow(false)
+    val scanning: StateFlow<Boolean> = _scanning.asStateFlow()
+    private var scanReceiverRegistered = false
+    /** 本次扫描开始时间：防抖，避免重复点「重新扫描」导致频繁 cancel/startDiscovery */
+    private var scanStartedAtMs = 0L
+    /** 扫描结果地址 → RSSI，用于按信号强弱排序与展示 */
+    private val scanRssi = java.util.concurrent.ConcurrentHashMap<String, Int>()
+    /** 扫描兜底超时：个别 ROM 不发 ACTION_DISCOVERY_FINISHED，避免界面一直显示正在搜索 */
+    private val scanTimeoutRunnable = Runnable {
+        _scanning.value = false
+        val adapter = (appContext?.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
+        try { adapter?.cancelDiscovery() } catch (_: Exception) { }
+    }
+    /** 正在等待连接的设备地址，供状态栏/设备页展示 */
+    private val _connectingAddress = MutableStateFlow<String?>(null)
+    val connectingAddress: StateFlow<String?> = _connectingAddress.asStateFlow()
+    /** 注册尝试日志：失败时直接展示在设备页，便于定位 */
+    private val registerTrace = java.util.Collections.synchronizedList(mutableListOf<String>())
     private var bondReceiverRegistered = false
     private var bluetoothStateReceiverRegistered = false
     @Volatile private var recoveryInProgress = false
@@ -100,6 +143,7 @@ object HidRemoteManager {
             } else if (state == BluetoothAdapter.STATE_TURNING_OFF || state == BluetoothAdapter.STATE_OFF) {
                 // 蓝牙关了就不存在“可被发现”，直接清倒计时，避免按钮停在旧秒数
                 clearDiscoverState()
+                stopDeviceScan()
                 // 让设备页按白名单刷新（此时系统读不到配对，但仍应显示已有设备而非空白）
                 bumpDeviceList()
             }
@@ -114,19 +158,76 @@ object HidRemoteManager {
             val state = intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.BOND_NONE)
             if (device == null) return
             if (state == BluetoothDevice.BOND_BONDED) {
-                // 只有「让手机可被发现」窗口期内配对的设备才自动进白名单，
+                // 「让手机可被发现」窗口内配对，或由本 App 主动发起配对的设备才进白名单，
                 // 避免把耳机等无关设备也加进遥控列表。
-                if (System.currentTimeMillis() < discoverableUntilMs) {
+                val fromApp = device.address == pendingPairAddress
+                if (fromApp || System.currentTimeMillis() < discoverableUntilMs) {
                     rememberRemoteDevice(device)
                     _lastMessage.value = "已添加遥控设备：${safeDeviceName(device)}"
                 }
                 // 无论是否入白名单都通知设备页重读：系统配对状态变了，列表可能新增/还原
                 bumpDeviceList()
+                if (fromApp) {
+                    pendingPairAddress = null
+                    pairConnectAddress = device.address
+                    _scannedDevices.value = _scannedDevices.value.filterNot { it.address == device.address }
+                    // 配对刚完成时主机侧 SDP 可能还没建好：稍等片刻发起连接，并做有限次观察/重试
+                    schedulePairConnect(device, 700L)
+                }
+            } else if (state == BluetoothDevice.BOND_BONDING) {
+                if (device.address == pendingPairAddress) {
+                    _lastMessage.value = "正在与 ${safeDeviceName(device)} 配对…"
+                }
             } else if (state == BluetoothDevice.BOND_NONE) {
                 // 在系统里取消配对：白名单里的地址会被 pairedDevices 顺手剔除，这里通知页面重读
+                if (device.address == pendingPairAddress) {
+                    pendingPairAddress = null
+                    pairConnectAddress = null
+                    _lastMessage.value = "配对失败或已取消，请确认对方已取消旧配对后重试"
+                }
                 bumpDeviceList()
             }
         }
+    }
+
+    private val scanReceiver = object : android.content.BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                BluetoothDevice.ACTION_FOUND -> {
+                    val device: BluetoothDevice? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
+                        intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
+                    else @Suppress("DEPRECATION") intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
+                    if (device == null) return
+                    val bondState = try { device.bondState } catch (e: SecurityException) { return }
+                    if (bondState != BluetoothDevice.BOND_NONE) return
+                    // 忽略扫描到本机自身
+                    val selfAddr = try {
+                        (appContext?.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter?.address
+                    } catch (_: SecurityException) { null }
+                    if (selfAddr != null && device.address == selfAddr) return
+                    val rssi = intent.getShortExtra(BluetoothDevice.EXTRA_RSSI, Short.MIN_VALUE).toInt()
+                    scanRssi[device.address] = rssi
+                    val cur = _scannedDevices.value
+                    if (cur.any { it.address == device.address }) return
+                    // 按信号强度从强到弱排列，方便优先选择近处的目标设备
+                    _scannedDevices.value = (cur + device).sortedByDescending {
+                        scanRssi[it.address] ?: Int.MIN_VALUE
+                    }
+                }
+                BluetoothAdapter.ACTION_DISCOVERY_FINISHED -> {
+                    _scanning.value = false
+                    mainHandler.removeCallbacks(scanTimeoutRunnable)
+                }
+            }
+        }
+    }
+
+    /** 扫描信号强度标签：供设备页展示（强/中/弱） */
+    fun scanSignalLabel(address: String): String = when {
+        !scanRssi.containsKey(address) -> ""
+        (scanRssi[address] ?: -127) >= -60 -> "信号强"
+        (scanRssi[address] ?: -127) >= -75 -> "信号中"
+        else -> "信号弱"
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -305,6 +406,23 @@ object HidRemoteManager {
                 android.util.Log.w("HidRemote", "注册配对状态广播失败", e)
             }
         }
+        if (!scanReceiverRegistered) {
+            try {
+                val filter = android.content.IntentFilter().apply {
+                    addAction(BluetoothDevice.ACTION_FOUND)
+                    addAction(BluetoothAdapter.ACTION_DISCOVERY_FINISHED)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    appContext!!.registerReceiver(scanReceiver, filter, Context.RECEIVER_EXPORTED)
+                } else {
+                    @Suppress("UnspecifiedRegisterReceiverFlag")
+                    appContext!!.registerReceiver(scanReceiver, filter)
+                }
+                scanReceiverRegistered = true
+            } catch (e: Exception) {
+                android.util.Log.w("HidRemote", "注册蓝牙扫描广播失败", e)
+            }
+        }
         val adapter = (appContext!!.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
             ?: run { _state.value = HidState.Error("本设备不支持蓝牙"); return false }
         if (!adapter.isEnabled) {
@@ -340,10 +458,17 @@ object HidRemoteManager {
         initializing = true
         initStartedAt = System.currentTimeMillis()
         _state.value = HidState.Registering
+        scheduleRegisterWatchdog()
         val requested = try {
             adapter.getProfileProxy(appContext, serviceListener, BluetoothProfile.HID_DEVICE)
         } catch (e: Exception) { false }
-        if (!requested) initializing = false
+        if (!requested) {
+            // 不支持蓝牙 HID 的机型：getProfileProxy 直接被拒。
+            // 这里必须立刻给失败看板，不能停在「HID 注册中…」
+            initializing = false
+            recordTrace("getProfileProxy=false")
+            reportRegisterFailure()
+        }
         return requested
     }
 
@@ -356,7 +481,10 @@ object HidRemoteManager {
                 try { registerHidApp() }
                 catch (e: SecurityException) { _state.value = HidState.Error("蓝牙权限未就绪，请重试") }
             } else {
+                // 系统不支持 BluetoothHidDevice（不支持的机型）：立刻给失败看板，不卡「注册中」
                 initializing = false
+                recordTrace("onServiceConnected=非HID代理")
+                reportRegisterFailure()
             }
         }
 
@@ -370,6 +498,25 @@ object HidRemoteManager {
             _state.value = HidState.Idle
             scheduleRecovery(1200)
         }
+    }
+
+    /**
+     * 注册看门狗（仅 UI 兜底，绝不重建代理 / 绝不动注册链路）：
+     * 不支持蓝牙 HID 的机型上 getProfileProxy 可能返回 true 却永远不回调，
+     * 旧版会一直停在「HID 注册中…」。这里超时后统一切到 .28 的失败看板
+     * （原因清单 + 尝试记录），注册一旦成功立即取消，不影响任何正常注册。
+     */
+    private val registerWatchdog = Runnable {
+        if (appRegistered) return@Runnable
+        if (_state.value !is HidState.Registering) return@Runnable
+        android.util.Log.w("HidRemote", "注册看门狗超时：仍无 profile/注册结果，转失败看板")
+        recordTrace("看门狗超时(无注册结果)")
+        reportRegisterFailure()
+    }
+
+    private fun scheduleRegisterWatchdog() {
+        mainHandler.removeCallbacks(registerWatchdog)
+        mainHandler.postDelayed(registerWatchdog, 6000L)
     }
 
     /** 延迟自恢复：profile 被系统临时断开时自动重建，避免卡在“未就绪” */
@@ -427,33 +574,60 @@ object HidRemoteManager {
         val qos = BluetoothHidDeviceAppQosSettings(1, 800, 9, 0, 11250, 0)
         val ok = try { hid.registerApp(sdp, null, qos, executor, hidCallback) }
                  catch (e: SecurityException) { false }
+        recordTrace("完整模式:registerApp=$ok")
         if (ok == true) {
             // 注册请求成功即放行后续流程，不等系统回调，冷启动可省下几百毫秒
             onRegistered(clearFailures = false)
         } else {
             // 可能被系统判定为重复注册；先注销再重试一次，避免卡死
             _state.value = HidState.Registering
+            scheduleRegisterWatchdog()
             mainHandler.postDelayed({
+                if (hidDevice !== hid) {
+                    // 代理已切换：本次重试作废。仅当没有新注册流程占用时才释放 registering，
+                    // 否则会把新流程的注册锁提前打开，造成重复 registerApp
+                    if (hidDevice == null) synchronized(regLock) { registering = false }
+                    return@postDelayed
+                }
                 try { hid.unregisterApp() } catch (e: Exception) {
                     android.util.Log.w("HidRemote", "注销 HID 应用失败", e)
                 }
                 val retry = try { hid.registerApp(sdp, null, qos, executor, hidCallback) }
                              catch (e: SecurityException) { false }
+                recordTrace("完整模式:重试registerApp=$retry")
                 if (retry == true) {
                     onRegistered(clearFailures = false)
                 } else {
-                    synchronized(regLock) {
-                        appRegistered = false
-                        initializing = false
-                        registering = false
-                    }
-                    _state.value = HidState.Error(
-                        "HID 注册失败，点看原因",
-                        compatSuspected = isCompatEnvSuspected()
-                    )
+                    reportRegisterFailure()
                 }
             }, 350)
         }
+    }
+
+    private fun recordTrace(line: String) {
+        synchronized(registerTrace) {
+            registerTrace.add(line)
+            while (registerTrace.size > 8) registerTrace.removeAt(0)
+        }
+    }
+
+    private fun registerTraceText(): String = synchronized(registerTrace) { registerTrace.joinToString(" → ") }
+
+    /** 明确向用户报告 HID 注册失败：状态栏与设备页都会显示，不再停在无声的「准备中」 */
+    private fun reportRegisterFailure() {
+        mainHandler.removeCallbacks(registerWatchdog)
+        synchronized(regLock) {
+            appRegistered = false
+            initializing = false
+            registering = false
+        }
+        _state.value = HidState.Error(
+            "HID 注册失败，点看原因",
+            compatSuspected = isCompatEnvSuspected(),
+            registrationFailure = true,
+            detail = registerTraceText()
+        )
+        _lastMessage.value = "HID 注册失败"
     }
 
     /**
@@ -461,12 +635,15 @@ object HidRemoteManager {
      * 连接失败冷却在系统确认注册（onAppStatusChanged）时会被清掉，保证回调到达后必定重试一次。
      */
     private fun onRegistered(clearFailures: Boolean) {
+        mainHandler.removeCallbacks(registerWatchdog)
         synchronized(regLock) {
             appRegistered = true
             initializing = false
             registering = false
         }
         if (clearFailures) connectFailedAt.clear()
+        // 鼠标报告恒为 5 字节（含 AC Pan），与描述符一致
+        lastMouseReport = ByteArray(5)
         if (_state.value !is HidState.Connected) _state.value = HidState.Registered
         // HID 注册完成后系统可能顺手把本机设为可被发现：稍等片刻收回，
         // 用户此刻若正在用倒计时则不打扰（enforceNotDiscoverable 内部有判断）
@@ -475,7 +652,7 @@ object HidRemoteManager {
             val pending = pendingDevice
             if (pending != null) {
                 pendingDevice = null
-                connectToDevice(pending)
+                connectToDevice(pending, manual = true)
             } else if (connectedDevice == null) {
                 autoReconnectLastDevice()
             }
@@ -485,6 +662,7 @@ object HidRemoteManager {
     private val hidCallback = object : BluetoothHidDevice.Callback() {
 
         override fun onAppStatusChanged(pluggedDevice: BluetoothDevice?, registered: Boolean) {
+            recordTrace("回调 registered=$registered")
             if (registered) {
                 // 系统真正就绪：清掉失败冷却，再兜一次连接（幂等，已连则跳过）
                 onRegistered(clearFailures = true)
@@ -502,6 +680,8 @@ object HidRemoteManager {
         override fun onConnectionStateChanged(device: BluetoothDevice, state: Int) {
             when (state) {
                 BluetoothProfile.STATE_CONNECTED -> {
+                    _connectingAddress.value = null
+                    if (pairConnectAddress == device.address) pairConnectAddress = null
                     connectedDevice = device
                     currentButtons = 0
                     lastSendTimeMs = System.currentTimeMillis()
@@ -520,6 +700,7 @@ object HidRemoteManager {
                     bumpDeviceList()
                 }
                 BluetoothProfile.STATE_DISCONNECTED -> {
+                    _connectingAddress.value = null
                     connectedDevice = null
                     currentButtons = 0
                     // 断开即清空上一次连接遗留的「按住」状态，断线期间主机若来查询
@@ -550,7 +731,7 @@ object HidRemoteManager {
                     val target = pendingDevice
                     if (target != null) {
                         pendingDevice = null
-                        mainHandler.postDelayed({ connectToDevice(target) }, 250)
+                        mainHandler.postDelayed({ connectToDevice(target, manual = true) }, 250)
                     } else if (!userInitiatedDisconnect) {
                         // 主机临时断开（待机/休眠）时自动重连；用户主动断开则跳过
                         mainHandler.postDelayed({ autoReconnectLastDevice() }, 1000)
@@ -562,14 +743,17 @@ object HidRemoteManager {
 
         /** 主机请求报告时须应答，否则主机判定设备异常、忽略输入 —— 关键修复 */
         override fun onGetReport(device: BluetoothDevice?, type: Byte, id: Byte, bufferSize: Int) {
-            val reply = when (id.toInt()) {
-                HidConstants.REPORT_ID_KEYBOARD -> lastKeyboardReport
-                // 鼠标报告为 5 字节：buttons + X + Y + Wheel + Pan，长度必须与描述符一致
-                HidConstants.REPORT_ID_MOUSE -> lastMouseReport
-                HidConstants.REPORT_ID_CONSUMER -> ByteArray(2)
+            val rid = id.toInt()
+            val mouseId = HidConstants.REPORT_ID_MOUSE
+            val consumerId = HidConstants.REPORT_ID_CONSUMER
+            val reply = when {
+                rid == HidConstants.REPORT_ID_KEYBOARD -> lastKeyboardReport
+                // 鼠标：5 字节（含 Pan），长度必须与描述符一致
+                rid == mouseId -> lastMouseReport
+                rid == consumerId -> ByteArray(2)
                 // 手柄按实时状态应答，不用发送缓存：合并发送最多晚 16ms，
                 // 主机在这中间查询时应该看到最新摇杆/按钮，而不是上一帧。
-                HidConstants.REPORT_ID_GAMEPAD -> HidReportBuilder.gamepadReport(
+                rid == HidConstants.REPORT_ID_GAMEPAD -> HidReportBuilder.gamepadReport(
                     buttons = gpButtons.get(),
                     lx = gpLX, ly = gpLY, rx = gpRX, ry = gpRY
                 )
@@ -586,8 +770,8 @@ object HidRemoteManager {
         override fun onInterruptData(device: BluetoothDevice?, reportId: Byte, data: ByteArray?) {}
     }
 
-    /** 可被发现时长（秒）：固定 60 秒，到点自动收回 */
-    val discoverableSeconds: Int = 60
+    /** 可被发现时长（秒）：5 分钟，给平板 / 车机足够时间搜索并完成配对 */
+    val discoverableSeconds: Int = 300
 
     /** 让手机可被发现（主机侧添加设备是推荐的配对方式） */
     fun getDiscoverableIntent(durationSeconds: Int = discoverableSeconds): Intent =
@@ -671,7 +855,16 @@ object HidRemoteManager {
         }
     }
 
-    fun connectToDevice(device: BluetoothDevice) {
+    /**
+     * 连接到目标设备。
+     * [manual] = true：用户显式操作（点按设备、配对成功后自动连接），不受失败冷却限制；
+     * [manual] = false：后台自动重连，遵守冷却避免频繁打扰主机。
+     */
+    fun connectToDevice(device: BluetoothDevice, manual: Boolean = true) {
+        // 用户手动改连别的设备时，放弃上一次配对流程遗留的连接任务
+        if (manual && pairConnectAddress != null && pairConnectAddress != device.address) {
+            pairConnectAddress = null
+        }
         val hid = hidDevice
         if (hid == null || !appRegistered) {
             pendingDevice = device
@@ -699,16 +892,31 @@ object HidRemoteManager {
         }
         val now = System.currentTimeMillis()
         val failAt = connectFailedAt[device.address]
-        if (failAt != null && now - failAt < connectCooldownMs) {
+        if (!manual && failAt != null && now - failAt < connectCooldownMs) {
             _lastMessage.value = "请让手机可被发现，然后在电脑/电视的蓝牙设置里添加本手机"
             return
         }
+        // 用户主动点击时清掉该设备冷却，确保立即重试一次
+        if (manual) connectFailedAt.remove(device.address)
+        _connectingAddress.value = device.address
+        mainHandler.removeCallbacks(connectUiTimeout)
+        mainHandler.postDelayed(connectUiTimeout, 9000L)
         val result = try { hid.connect(device) } catch (e: Exception) { false }
         if (!result) {
+            _connectingAddress.value = null
+            mainHandler.removeCallbacks(connectUiTimeout)
             connectFailedAt[device.address] = now
             _lastMessage.value = "主动连接被拒绝：请在手机点“让手机可被发现”，再从电脑侧添加设备"
         } else {
             _lastMessage.value = "正在连接 ${safeDeviceName(device)}…"
+        }
+    }
+
+    /** 仅清理「正在连接」UI 状态，不触发任何重连或代理重建 */
+    private val connectUiTimeout = Runnable {
+        if (_connectingAddress.value != null) {
+            _connectingAddress.value = null
+            _lastMessage.value = "连接等待超时：请在电脑/电视侧重新发起添加设备"
         }
     }
 
@@ -728,7 +936,7 @@ object HidRemoteManager {
         } catch (e: Exception) { null } ?: return
         val stillBonded = try { device.bondState == BluetoothDevice.BOND_BONDED } catch (e: Exception) { false }
         if (!stillBonded) return
-        connectToDevice(device)
+        connectToDevice(device, manual = false)
     }
 
     fun disconnect() {
@@ -739,7 +947,145 @@ object HidRemoteManager {
             return
         }
         userInitiatedDisconnect = true
+        _connectingAddress.value = null
+        mainHandler.removeCallbacks(connectUiTimeout)
         hidDevice?.disconnect(device)
+    }
+
+    /** 从本设备扫描附近未配对蓝牙设备（设备页「从本设备发起连接」） */
+    fun startDeviceScan(): Boolean {
+        val ctx = appContext ?: return false
+        val adapter = (ctx.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
+        if (adapter == null || !adapter.isEnabled) {
+            _lastMessage.value = "请先打开系统蓝牙"
+            return false
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            (ContextCompat.checkSelfPermission(ctx, Manifest.permission.BLUETOOTH_SCAN)
+                    != PackageManager.PERMISSION_GRANTED ||
+                ContextCompat.checkSelfPermission(ctx, Manifest.permission.BLUETOOTH_CONNECT)
+                    != PackageManager.PERMISSION_GRANTED)
+        ) {
+            _lastMessage.value = "缺少蓝牙扫描 / 连接权限，请授权"
+            return false
+        }
+        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.R &&
+            ContextCompat.checkSelfPermission(ctx, Manifest.permission.ACCESS_FINE_LOCATION)
+                != PackageManager.PERMISSION_GRANTED
+        ) {
+            _lastMessage.value = "Android 11 及更早扫描附近设备需授予「位置信息」权限"
+            return false
+        }
+        init(ctx)
+        val now = System.currentTimeMillis()
+        // 扫描中重复点「重新扫描」：1 秒内连点忽略，避免反复 cancel/start 抖掉已发现设备
+        if (_scanning.value && now - scanStartedAtMs < 1000L) return true
+        return try {
+            adapter.cancelDiscovery()
+            mainHandler.removeCallbacks(scanTimeoutRunnable)
+            _scannedDevices.value = emptyList()
+            scanRssi.clear()
+            scanStartedAtMs = now
+            _scanning.value = true
+            val started = adapter.startDiscovery()
+            if (!started) {
+                _scanning.value = false
+            } else {
+                // 个别 ROM 不发 ACTION_DISCOVERY_FINISHED，15 秒兜底结束
+                mainHandler.postDelayed(scanTimeoutRunnable, 15000L)
+            }
+            started
+        } catch (e: SecurityException) {
+            _scanning.value = false
+            _lastMessage.value = "缺少蓝牙扫描权限，请授权"
+            false
+        }
+    }
+
+    fun stopDeviceScan() {
+        mainHandler.removeCallbacks(scanTimeoutRunnable)
+        val adapter = (appContext?.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
+        try { adapter?.cancelDiscovery() } catch (_: Exception) { }
+        _scanning.value = false
+    }
+
+    /**
+     * 由本设备向扫描到的设备发起配对；前提是先取消旧配对。
+     * 配对成功后 [bondReceiver] 会自动把设备加入白名单并发起 HID 连接。
+     */
+    fun pairAndConnect(device: BluetoothDevice): Boolean {
+        val ctx = appContext ?: return false
+        val bondState = try { device.bondState } catch (_: SecurityException) { return false }
+        if (bondState != BluetoothDevice.BOND_NONE) {
+            _lastMessage.value = "请先在双方取消旧配对，再从本设备发起连接"
+            return false
+        }
+        init(ctx)
+        pendingPairAddress = device.address
+        pairConnectAddress = null
+        _lastMessage.value = "正在与 ${safeDeviceName(device)} 配对…"
+        return try {
+            device.createBond()
+        } catch (e: SecurityException) {
+            pendingPairAddress = null
+            _lastMessage.value = "缺少蓝牙连接权限，请授权"
+            false
+        } catch (e: Exception) {
+            pendingPairAddress = null
+            _lastMessage.value = "发起配对失败，请重试"
+            false
+        }
+    }
+
+    /**
+     * 配对成功后自动连接：主机 SDP 可能还没就绪，先等 700ms 发起；
+     * 连接请求发出后只观察不重复发出，失败时最多再试 3 次，避免无意义刷请求。
+     */
+    private fun schedulePairConnect(
+        device: BluetoothDevice,
+        delayMs: Long,
+        connectTries: Int = 0,
+        waits: Int = 0
+    ) {
+        mainHandler.postDelayed({
+            // 目标已变（又配了别的设备 / 用户手动连了别的设备）或已连接：结束本次自动连接
+            if (pairConnectAddress != device.address) return@postDelayed
+            if (connectedDevice != null) {
+                if (connectedDevice?.address == device.address) pairConnectAddress = null
+                return@postDelayed
+            }
+            if (!appRegistered || hidDevice == null) {
+                // 注册尚未完成：挂为待连设备，注册成功后由 onRegistered 自动连接
+                connectToDevice(device, manual = true)
+                return@postDelayed
+            }
+            when {
+                connectingAddress.value == device.address -> {
+                    // 请求已发出，等待 STATE_CONNECTED / 超时，不重复 connect
+                    if (waits < 6) schedulePairConnect(device, 1500L, connectTries, waits + 1)
+                }
+                connectTries < 3 -> {
+                    connectToDevice(device, manual = true)
+                    schedulePairConnect(device, 1500L, connectTries + 1, waits + 1)
+                }
+                else -> {
+                    pairConnectAddress = null
+                    _lastMessage.value = "配对成功，但连接超时：请确认电脑/电视端已就绪后重试"
+                }
+            }
+        }, delayMs)
+    }
+
+    /** 最近一次读到的本机蓝牙名；蓝牙关闭时 adapter.name 会返回 null，用缓存兜底 */
+    @Volatile private var cachedLocalName: String? = null
+
+    /** 本机蓝牙名：被控端搜索配对时看到的就是这个名字 */
+    fun localBluetoothName(): String {
+        val ctx = appContext ?: return cachedLocalName ?: android.os.Build.MODEL
+        val adapter = (ctx.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
+        val name = try { adapter?.name?.takeIf { it.isNotBlank() } } catch (_: SecurityException) { null }
+        if (name != null) cachedLocalName = name
+        return name ?: cachedLocalName ?: android.os.Build.MODEL
     }
 
     /** 手动重试注册（供状态栏点击调用） */
@@ -816,10 +1162,14 @@ object HidRemoteManager {
      * 避免高速移动 / 飞鼠大幅转动时被 [HidReportBuilder.mouseReport] 截断丢位移。
      * 无位移时发一条仅含按键状态的报告，保证点击按下/松开不丢。
      */
+    /** 生成鼠标报告：两种模式共用 5 字节布局（含 AC Pan）。 */
+    private fun mouseReportBytes(buttons: Int, dx: Int, dy: Int, wheel: Int, pan: Int = 0): ByteArray =
+        HidReportBuilder.mouseReport(buttons, dx, dy, wheel, pan)
+
     private fun sendMouseDelta(buttons: Int, dx: Int, dy: Int, wheel: Int = 0, pan: Int = 0) {
         val reports = HidReportBuilder.mouseMoveReports(buttons, dx, dy, wheel, pan)
         if (reports.isEmpty()) {
-            rawSend(HidConstants.REPORT_ID_MOUSE, HidReportBuilder.mouseReport(buttons, 0, 0, 0, 0))
+            rawSend(HidConstants.REPORT_ID_MOUSE, mouseReportBytes(buttons, 0, 0, 0, 0))
             return
         }
         for (r in reports) rawSend(HidConstants.REPORT_ID_MOUSE, r)
@@ -831,7 +1181,7 @@ object HidRemoteManager {
             // 用完整 5 字节鼠标报告唤醒，长度必须和描述符一致，否则主机会丢弃
             rawSend(
                 HidConstants.REPORT_ID_MOUSE,
-                HidReportBuilder.mouseReport(currentButtons, 0, 0, 0)
+                mouseReportBytes(currentButtons, 0, 0, 0)
             )
         }
         lastSendTimeMs = now
@@ -913,7 +1263,7 @@ object HidRemoteManager {
     private fun sendMouseStateReliable(buttons: Int, attempt: Int = 0) {
         val ok = rawSend(
             HidConstants.REPORT_ID_MOUSE,
-            HidReportBuilder.mouseReport(buttons, 0, 0, 0)
+            mouseReportBytes(buttons, 0, 0, 0)
         )
         if (!ok && connectedDevice != null && attempt < 6) {
             sendHandler.postDelayed({ sendMouseStateReliable(buttons, attempt + 1) }, 20)
@@ -1291,7 +1641,7 @@ object HidRemoteManager {
     fun releaseAll() {
         currentButtons = 0
         sendHandler.post {
-            rawSend(HidConstants.REPORT_ID_MOUSE, HidReportBuilder.mouseReport(0, 0, 0, 0))
+            rawSend(HidConstants.REPORT_ID_MOUSE, mouseReportBytes(0, 0, 0, 0))
         }
         // 键盘 / 媒体 / 手柄的“抬起”走同一条线程，保证与尚未完成的按下保持先后顺序
         keyHandler.post {

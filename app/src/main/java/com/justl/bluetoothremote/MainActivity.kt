@@ -130,6 +130,10 @@ class MainActivity : ComponentActivity() {
         } else {
             permissions += Manifest.permission.BLUETOOTH
             permissions += Manifest.permission.BLUETOOTH_ADMIN
+            // Android 9~11 扫描附近蓝牙设备需要「位置信息」权限（Android 12+ 才改为「附近设备」）；
+            // 不授予只影响从本机扫描，不影响 HID 注册
+            permissions += Manifest.permission.ACCESS_FINE_LOCATION
+            permissions += Manifest.permission.ACCESS_COARSE_LOCATION
         }
         val needed = permissions.filter {
             ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
