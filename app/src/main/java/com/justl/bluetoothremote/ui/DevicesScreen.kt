@@ -79,12 +79,8 @@ fun DevicesScreen(
     }
     val regError = hidState as? HidRemoteManager.HidState.Error
     val registering = hidState as? HidRemoteManager.HidState.Registering
-    val compatActive = when (hidState) {
-        is HidRemoteManager.HidState.Registered -> (hidState as HidRemoteManager.HidState.Registered).compat
-        is HidRemoteManager.HidState.Connected -> (hidState as HidRemoteManager.HidState.Connected).compat
-        else -> false
-    }
     val deviceInfo = remember { HidRemoteManager.deviceInfo() }
+    val connectingAddr by HidRemoteManager.connectingAddress.collectAsState()
 
     // 「从本设备发起连接」：扫描弹窗
     var showScanDialog by remember { mutableStateOf(false) }
@@ -137,6 +133,20 @@ fun DevicesScreen(
                         color = TextSecondary, fontSize = 12.sp, lineHeight = 18.sp
                     )
                     Spacer(Modifier.height(10.dp))
+                    if (scanning) {
+                        LinearProgressIndicator(
+                            modifier = Modifier.fillMaxWidth().height(2.dp).clip(RoundedCornerShape(2.dp)),
+                            color = Accent,
+                            trackColor = Accent.copy(alpha = 0.15f)
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            if (scannedDevices.isEmpty()) "正在搜索附近蓝牙设备…"
+                            else "正在搜索… 已发现 ${scannedDevices.size} 台，可先点选下方设备",
+                            color = TextTertiary, fontSize = 11.sp
+                        )
+                        Spacer(Modifier.height(6.dp))
+                    }
                     Column(
                         Modifier
                             .fillMaxWidth()
@@ -144,14 +154,18 @@ fun DevicesScreen(
                             .verticalScroll(rememberScrollState())
                     ) {
                         if (scannedDevices.isEmpty()) {
-                            Text(
-                                if (scanning) "正在搜索附近蓝牙设备…"
-                                else "未发现可配对的设备。请确认对方已开启蓝牙、已取消旧配对，然后点「重新扫描」。",
-                                color = TextTertiary, fontSize = 12.sp, lineHeight = 18.sp,
-                                modifier = Modifier.padding(vertical = 10.dp)
-                            )
+                            if (!scanning) {
+                                Text(
+                                    "未发现可配对的设备。请确认对方已开启蓝牙、已取消旧配对，然后点「重新扫描」。",
+                                    color = TextTertiary, fontSize = 12.sp, lineHeight = 18.sp,
+                                    modifier = Modifier.padding(vertical = 10.dp)
+                                )
+                            }
                         } else {
                             scannedDevices.forEach { found ->
+                                val rawName = found.safeName()
+                                val displayName = if (rawName == found.address) "未知设备" else rawName
+                                val signal = HidRemoteManager.scanSignalLabel(found.address)
                                 Row(
                                     Modifier
                                         .fillMaxWidth()
@@ -170,8 +184,11 @@ fun DevicesScreen(
                                     )
                                     Spacer(Modifier.width(10.dp))
                                     Column(Modifier.weight(1f)) {
-                                        Text(found.safeName(), color = TextPrimary, fontSize = 13.sp)
-                                        Text(found.address, color = TextTertiary, fontSize = 10.sp)
+                                        Text(displayName, color = TextPrimary, fontSize = 13.sp)
+                                        Text(
+                                            if (signal.isNotBlank()) "${found.address} · $signal" else found.address,
+                                            color = TextTertiary, fontSize = 10.sp
+                                        )
                                     }
                                     Text("配对", color = Accent, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                                 }
@@ -244,9 +261,7 @@ fun DevicesScreen(
                 )
             }
             Spacer(Modifier.height(14.dp))
-        } else if (registering != null || compatActive) {
-            // HID 加载态 / 兼容模式运行态：明确显示档位与手柄限制
-            val isCompat = registering?.compat == true || compatActive
+        } else if (registering != null) {
             Column(
                 Modifier
                     .fillMaxWidth()
@@ -255,22 +270,12 @@ fun DevicesScreen(
                     .border(1.dp, Accent.copy(alpha = 0.25f), RoundedCornerShape(16.dp))
                     .padding(horizontal = 14.dp, vertical = 10.dp)
             ) {
-                Text(
-                    if (registering != null)
-                        (if (registering.compat) "启动兼容方案（档位1）…" else "HID 注册中（${registering.profileLabel}）…")
-                    else "兼容模式运行中（档位1）",
-                    color = Accent, fontSize = 13.sp, fontWeight = FontWeight.Medium
-                )
-                if (isCompat) {
-                    Spacer(Modifier.height(3.dp))
-                    Text(
-                        "兼容档位 1 仅支持键鼠 / 媒体键，不支持手柄模式。",
-                        color = TextSecondary, fontSize = 12.sp, lineHeight = 17.sp
-                    )
-                }
+                Text("HID 注册中…", color = Accent, fontSize = 13.sp, fontWeight = FontWeight.Medium)
             }
             Spacer(Modifier.height(14.dp))
         }
+
+        Spacer(Modifier.height(14.dp))
 
         // 已配对设备无法直接遥控的说明
         Column(
@@ -404,6 +409,7 @@ fun DevicesScreen(
 
         devices.forEach { device ->
             val isThisConnected = connected && device.address == connectedAddr
+            val isThisConnecting = connectingAddr == device.address
             Row(
                 Modifier
                     .fillMaxWidth()
@@ -444,8 +450,16 @@ fun DevicesScreen(
                     )
                     Spacer(Modifier.height(1.dp))
                     Text(
-                        if (isThisConnected) "已连接 · 点按断开" else "点按连接",
-                        color = if (isThisConnected) OnlineGreen else TextTertiary,
+                        when {
+                            isThisConnected -> "已连接 · 点按断开"
+                            isThisConnecting -> "正在连接…"
+                            else -> "点按连接"
+                        },
+                        color = when {
+                            isThisConnected -> OnlineGreen
+                            isThisConnecting -> Accent
+                            else -> TextTertiary
+                        },
                         fontSize = 11.sp
                     )
                 }

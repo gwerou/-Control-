@@ -63,8 +63,9 @@ class HidKeepAliveService : Service() {
             // 个别 ROM 在权限/通知受限时抛异常，不能让服务启动导致崩溃
             try { startForeground(NOTIFICATION_ID, notification) } catch (_: Exception) { }
         }
-        // 服务若被系统回收后重建，兜底恢复 HID 注册与自动重连；主动 stopService 不会触发重建
-        HidRemoteManager.ensureReady()
+        // 此处绝不能调用 HidRemoteManager.ensureReady()：重连会触发新的连接动作，
+        // 与保活服务启动互相叠加。回前台恢复由 MainActivity.onResume() 负责，
+        // 服务只管理前台通知与 WakeLock。
         return START_STICKY
     }
 
@@ -79,6 +80,7 @@ class HidKeepAliveService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        serviceRunning = false
         releaseWakeLock()
         super.onDestroy()
     }
@@ -141,18 +143,24 @@ class HidKeepAliveService : Service() {
         private const val NOTIFICATION_ID = 2026
         private const val EXTRA_DEVICE_NAME = "device_name"
         private const val WAKE_LOCK_TAG = "BluetoothRemote:HidKeepAlive"
+        /** 避免重复 startForegroundService 导致 onStartCommand 被不断重入。 */
+        @Volatile private var serviceRunning = false
 
         fun start(context: Context, deviceName: String?) {
+            if (serviceRunning) return
             try {
                 val intent = Intent(context, HidKeepAliveService::class.java)
                     .putExtra(EXTRA_DEVICE_NAME, deviceName)
+                serviceRunning = true
                 ContextCompat.startForegroundService(context, intent)
             } catch (e: Exception) {
+                serviceRunning = false
                 android.util.Log.w("HidKeepAlive", "启动保活服务失败", e)
             }
         }
 
         fun stop(context: Context) {
+            serviceRunning = false
             try { context.stopService(Intent(context, HidKeepAliveService::class.java)) }
             catch (_: Exception) { }
         }

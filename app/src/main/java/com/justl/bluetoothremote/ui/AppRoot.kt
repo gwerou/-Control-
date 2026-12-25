@@ -149,12 +149,9 @@ fun AppRoot(settings: SettingsStore) {
 
     val connected = hidState is HidRemoteManager.HidState.Connected
     val statusText = when (val s = hidState) {
-        is HidRemoteManager.HidState.Connected ->
-            s.deviceName + (if (s.compat) " · 兼容模式" else "")
-        is HidRemoteManager.HidState.Registering ->
-            if (s.compat) "启动兼容方案（档位1）…" else "HID 注册中（${s.profileLabel}）…"
-        is HidRemoteManager.HidState.Registered ->
-            if (s.compat) "等待连接 · 兼容模式" else "等待连接"
+        is HidRemoteManager.HidState.Connected -> s.deviceName
+        is HidRemoteManager.HidState.Registering -> "HID 注册中…"
+        is HidRemoteManager.HidState.Registered -> "等待连接"
         is HidRemoteManager.HidState.Error -> "HID 注册失败"
         else -> "未就绪"
     }
@@ -816,5 +813,5 @@ internal fun hidFailureHelpText(compatSuspected: Boolean): String = buildString 
     append("• Android 12+ 未授予蓝牙连接权限（BLUETOOTH_CONNECT），需在系统设置中允许\n")
     append("• Android 11 及更早没有「附近设备」权限（Android 12 才有），HID 注册不需要该权限；从本机扫描设备所需的是「位置信息」权限\n")
     append("• 鸿蒙兼容容器（卓易通 / 出境易）不支持蓝牙 HID 设备模式\n")
-    append("\n完整模式与兼容档位 1 均已尝试；兼容档位 1 仅提供键鼠 / 媒体键，不支持手柄模式。")
+    append("\n若此前与电脑/电视配对过其它版本，请在双方取消配对后重新配对一次，清除主机缓存的旧 HID 描述符。")
 }
